@@ -43,6 +43,11 @@ on:
 jobs:
   build:
     uses: Global4Communications/org-workflows/.github/workflows/docker-build-push.yml@main
+    ## Publishing uses this repo's GITHUB_TOKEN. Keep the GHCR package linked
+    ## to this repo with default access settings.
+    permissions:
+      contents: read
+      packages: write
     secrets:
       webservices_pat: ${{ secrets.WEBSERVICES_PAT }}
     ## Everything below is optional and shows the defaults. Drop one "# " to
@@ -58,8 +63,17 @@ jobs:
     #   ## gives staging, staging-<commit> and staging-pr-<n>.
     #   variant: ''
     #
+    #   ## Build another repo's code; it lands in src/, this repo keeps the
+    #   ## Dockerfile. Pair with context: src.
+    #   source_repo: Global4Communications/portal_res
+    #   ref: upgrade/php85-laravel13
+    #   context: src
+    #
     #   ## Prefer moving the file to the repo root over setting this.
     #   dockerfile: Dockerfile
+    #
+    #   ## Runs after the build, before the push. $IMAGE_REF is the built image.
+    #   smoke_command: docker run --rm --user 2001:2001 "$IMAGE_REF" php artisan --version
     #
     #   ## One KEY=value per line.
     #   build_args: |
@@ -70,12 +84,16 @@ jobs:
 
 | Trigger | Tags pushed |
 | --- | --- |
-| push to main | `latest`, `<commit>` |
-| pull request | `pr-<number>`, `<commit>` |
+| push to main / manual run | `latest`, `<commit8>-<run>` |
+| pull request | `pr-<number>`, `<commit8>-<run>` |
 
 A PR only ever moves its own `pr-<number>` tag, so it cannot overwrite what
-consumers track. The commit tag is immutable — pin a deployment to it, or roll
-back to it. `sha_tag` and `digest` are exposed as outputs so a following job can
+consumers track. The `<commit8>-<run>` tag is immutable — pin a deployment to it,
+or roll back to it. A re-run adds `-<attempt>`. The run summary shows the tag.
+
+Every build pulls the base image fresh with no layer cache, so a rebuilt base
+(PHP patch release) is always picked up. The image is pushed only after the
+optional smoke test passes. `sha_tag` and `digest` are exposed as outputs so a following job can
 deploy exactly the build that just ran.
 
 ### Build metadata
