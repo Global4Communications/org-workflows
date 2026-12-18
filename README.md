@@ -43,6 +43,11 @@ on:
 jobs:
   build:
     uses: Global4Communications/org-workflows/.github/workflows/docker-build-push.yml@main
+    ## Publishing uses this repo's GITHUB_TOKEN. Keep the GHCR package linked
+    ## to this repo with default access settings.
+    permissions:
+      contents: read
+      packages: write
     secrets:
       webservices_pat: ${{ secrets.WEBSERVICES_PAT }}
     ## Everything below is optional and shows the defaults. Drop one "# " to
