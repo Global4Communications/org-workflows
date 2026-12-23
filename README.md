@@ -118,9 +118,53 @@ RUN printf 'commit: %s\nbuilt:  %s\nrun:    %s\n' \
     && chown phpapp:phpapp /var/www/html/public/version.txt
 ```
 
+Pass `version` to push a release tag such as `v1.0.0` in place of `latest`; the
+build also receives it as `BUILD_VERSION`.
+
 Deployment is deliberately not part of this workflow — it differs too much
 between apps (terraform pin, `az` sitecontainer update, restart-to-pull) to be
-worth a pile of conditional inputs.
+worth a pile of conditional inputs. Apps released from a GitHub release use
+`app-service-release.yml` below.
+
+## app-service-release.yml
+
+Pilot. Builds the image for a GitHub release, deploys it to an Azure App Service
+running in sitecontainers mode, and passes once the app serves the new version.
+Azure sign-in uses OIDC, so there is no Azure secret to store. Terraform writes the
+caller into each app's repo, with the app's own values filled in:
+
+```yaml
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  release:
+    uses: Global4Communications/org-workflows/.github/workflows/app-service-release.yml@main
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      environment: staging
+      app_name: example-app-service
+      resource_group: example-rg
+      client_id: 00000000-0000-0000-0000-000000000000
+      tenant_id: 00000000-0000-0000-0000-000000000000
+      subscription_id: 00000000-0000-0000-0000-000000000000
+    secrets:
+      webservices_pat: ${{ secrets.WEBSERVICES_PAT }}
+```
+
+- Release tags look like `v1.0.0`, and the image gets the same tag.
+- The app must serve `/version.txt` with a `version: <tag>` line, written from the
+  `BUILD_VERSION` build arg.
+- To roll back, run the workflow by hand and choose the older release's tag, or re-run
+  that release's workflow (GitHub allows this for 30 days). The existing image is
+  redeployed, not rebuilt.
 
 ## static-web-app-deploy.yml
 

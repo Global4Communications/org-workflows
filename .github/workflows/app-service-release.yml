@@ -1,0 +1,140 @@
+name: Release to Azure App Service
+
+# The caller's job must grant
+#   permissions:
+#     contents: read
+#     packages: write
+#     id-token: write
+# and the app must serve /version.txt with a "version: <tag>" line.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment to deploy from.  The Azure deploy identity trusts only this one.
+        required: true
+        type: string
+      app_name:
+        required: true
+        type: string
+      resource_group:
+        required: true
+        type: string
+      client_id:
+        description: Client ID of the app's deploy identity
+        required: true
+        type: string
+      tenant_id:
+        required: true
+        type: string
+      subscription_id:
+        required: true
+        type: string
+      target_port:
+        description: Port the main container listens on
+        required: false
+        type: string
+        default: '80'
+    secrets:
+      webservices_pat:
+        required: true
+
+concurrency:
+  group: app-service-release-${{ inputs.app_name }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Find image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      exists: ${{ steps.find.outputs.exists }}
+    steps:
+      - name: Check this is a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Run this from a release tagged like v1.0.0 (got '$VERSION')"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" --jq '"Release: \(.html_url)"'
+
+      # Rolling back to an old release redeploys the image it shipped, because a
+      # rebuild picks up a newer base image.  Only a 404 means "not built yet".
+      - name: Look for an image already built for this release
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: orgs/${{ github.repository_owner }}/packages/container/${{ github.event.repository.name }}/versions
+          VERSION: ${{ github.ref_name }}
+        run: |
+          if tags="$(gh api --paginate "$PACKAGE" --jq '.[].metadata.container.tags[]' 2>error.txt)"; then
+            if grep -qxF -- "$VERSION" <<< "$tags"; then exists=true; else exists=false; fi
+          elif grep -q 'HTTP 404' error.txt; then
+            exists=false
+          else
+            cat error.txt >&2
+            exit 1
+          fi
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: image
+    if: needs.image.outputs.exists == 'false'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-build-push.yml
+    with:
+      version: ${{ github.ref_name }}
+    secrets:
+      webservices_pat: ${{ secrets.webservices_pat }}
+
+  deploy:
+    name: Deploy
+    needs: [image, build]
+    if: ${{ !cancelled() && needs.image.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      id-token: write
+    env:
+      APP: ${{ inputs.app_name }}
+      RESOURCE_GROUP: ${{ inputs.resource_group }}
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ inputs.client_id }}
+          tenant-id: ${{ inputs.tenant_id }}
+          subscription-id: ${{ inputs.subscription_id }}
+
+      # The CLI clears the port when it isn't passed.
+      - name: Deploy
+        env:
+          IMAGE: ghcr.io/global4communications/${{ github.event.repository.name }}
+          TARGET_PORT: ${{ inputs.target_port }}
+        run: |
+          az webapp sitecontainers update --name "$APP" --resource-group "$RESOURCE_GROUP" \
+            --container-name main --image "$IMAGE:$VERSION" --target-port "$TARGET_PORT" --output none
+          az webapp restart --name "$APP" --resource-group "$RESOURCE_GROUP"
+
+      - name: Wait for the new version
+        run: |
+          host="$(az webapp show --name "$APP" --resource-group "$RESOURCE_GROUP" --query defaultHostName --output tsv)"
+          for _ in {1..60}; do
+            running="$(curl -fsS --max-time 10 "https://$host/version.txt" 2>/dev/null | sed -n 's/^version: *//p' || true)"
+            if [ "$running" = "$VERSION" ]; then
+              echo "Running \`$VERSION\` at https://$host" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$APP reports '${running:-no version}' instead of $VERSION"
+          exit 1
